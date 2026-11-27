@@ -5,6 +5,23 @@ final class StripchatPlaybackTests: XCTestCase {
     private let keys = ["fixture-key": "fixture-public-decode-key"]
     private let base = URL(string: "https://media.example/room/source.m3u8")!
 
+    func testAudioSyncShiftsOnlyTheMuxedAudioTrack() {
+        let video = HEVCTransport.Track(timescale: 90_000, start: 900_000, samples: [])
+        let audio = HEVCTransport.Track(timescale: 48_000, start: 480_000, samples: [])
+        let initData = HEVCFragments.initialization(width: 320, height: 180, config: Data(),
+                                                    audio: audio, audioConfig: Data([0x11, 0x90]), channels: 2)
+        let scales = StripchatAudioTiming.timescales(in: initData)
+        XCTAssertEqual(scales, [2: 48_000])
+        let fragment = HEVCFragments.fragment(video: video, audio: audio)
+        let expectedAudio = HEVCTransport.Track(timescale: 48_000, start: 468_000, samples: [])
+        XCTAssertEqual(StripchatAudioTiming.shiftingAudio(in: fragment, milliseconds: -250, timescales: scales),
+                       HEVCFragments.fragment(video: video, audio: expectedAudio))
+        let delayedAudio = HEVCTransport.Track(timescale: 48_000, start: 492_000, samples: [])
+        XCTAssertEqual(StripchatAudioTiming.shiftingAudio(in: fragment, milliseconds: 250, timescales: scales),
+                       HEVCFragments.fragment(video: video, audio: delayedAudio))
+        XCTAssertEqual(StripchatAudioTiming.shiftingAudio(in: fragment, milliseconds: 0, timescales: scales), fragment)
+    }
+
     func testSCUsesOriginalMasterAndKeepsAllOtherPlatformsOnTheirOwnPlan() throws {
         let data: [String: Any] = ["platform_code": "sc_chinese", "chat_room_id": 90001,
                                    "cdn_hls_url": "https://relay.example/api.php?r=live/hls&u=low"]

@@ -74,6 +74,7 @@ jobs:
             -c:v libx265 -pix_fmt yuv420p -preset ultrafast -threads 2 \
             -x265-params pools=1:frame-threads=1:keyint=48:min-keyint=48:scenecut=0:repeat-headers=1 \
             -c:a aac -hls_time 2 -hls_playlist_type vod tests/Fixtures/hevc-test.m3u8
+          printf '%s\n' '#EXTM3U' '#EXT-X-STREAM-INF:BANDWIDTH=2560000' 'hevc-test.m3u8' > tests/Fixtures/hevc-master.m3u8
           python3 -m venv build/fixture-venv
           build/fixture-venv/bin/pip install -q cryptography
           build/fixture-venv/bin/python scripts/fixture_server.py > build/fixture-server.log 2>&1 &

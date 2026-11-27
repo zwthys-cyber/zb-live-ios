@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 
 enum StripchatPlaybackError: LocalizedError, Equatable {
-    case noVariant, unknownScheme, invalidSegment, unavailable
+    case noVariant, unknownScheme, invalidSegment, unavailable, audioTimingUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -10,6 +10,7 @@ enum StripchatPlaybackError: LocalizedError, Equatable {
         case .unknownScheme: return "SC 已更新播放协议，请更新应用后重试。"
         case .invalidSegment: return "SC 视频地址解析失败，请重新连接。"
         case .unavailable: return "SC 未返回有效直播内容，房间可能已下播或切换为收费／私密状态。"
+        case .audioTimingUnavailable: return "这条 SC 线路暂时无法校准音画。可以将声音偏移恢复为 0 毫秒。"
         }
     }
 }

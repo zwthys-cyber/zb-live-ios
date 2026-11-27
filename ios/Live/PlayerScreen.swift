@@ -11,6 +11,7 @@ final class PlaybackModel: NSObject, ObservableObject {
     @Published var pipActive = false
     @Published var isReady = false
     @Published var playbackStarted = false
+    @Published private(set) var stripchatAudioOffsetMS = 0
     var ready: (() -> Void)?
     private var statusObservation: NSKeyValueObservation?
     private var timeObservation: NSKeyValueObservation?
@@ -46,12 +47,23 @@ final class PlaybackModel: NSObject, ObservableObject {
         if player.timeControlStatus == .paused { player.play() }
     }
 
+    var supportsStripchatAudioAdjustment: Bool { playbackCandidates.contains { $0.kind == .stripchat } }
+
+    func setStripchatAudioOffset(_ milliseconds: Int) {
+        let offset = max(-1000, min(1000, milliseconds))
+        guard offset != stripchatAudioOffsetMS else { return }
+        stripchatAudioOffsetMS = offset
+        start()
+    }
+
     func start() {
         playTask?.cancel()
         connectionTimeout?.cancel()
         tunnel?.stop()
         tunnel = nil
         clearObservations()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
         wantsPlay = true
         holdPlayback = false
         playbackStarted = false
@@ -110,7 +122,7 @@ final class PlaybackModel: NSObject, ObservableObject {
         for group in Self.grouped(candidates) {
             if Task.isCancelled { return }
             buffering = true
-            let tunnel = PlaybackTunnel()
+            let tunnel = PlaybackTunnel(stripchatAudioOffsetMS: stripchatAudioOffsetMS)
             self.tunnel?.stop()
             self.tunnel = tunnel
             do {
@@ -336,6 +348,7 @@ struct PlayerScreen: View {
     @EnvironmentObject private var library: LibraryStore
     @StateObject private var model: PlaybackModel
     @State private var fullScreen = false
+    @State private var audioSync = false
 
     init(item: LiveItem, onReconnect: (() -> Void)? = nil) {
         self.item = item; self.onReconnect = onReconnect
@@ -386,8 +399,22 @@ struct PlayerScreen: View {
                     .labelStyle(.iconOnly).accessibilityIdentifier("playerFullscreen")
                     .disabled(!model.isReady || model.error != nil)
                 Button { library.toggleFavorite(item) } label: { Image(systemName: library.isFavorite(item) ? "heart.fill" : "heart") }.accessibilityLabel("收藏视频")
-                ShareLink(item: item.url)
+                if model.supportsStripchatAudioAdjustment {
+                    Menu("更多", systemImage: "ellipsis.circle") {
+                        Button("音画同步", systemImage: "waveform") { audioSync = true }
+                        ShareLink(item: item.url)
+                    }.labelStyle(.iconOnly)
+                } else {
+                    ShareLink(item: item.url)
+                }
             }
+        }
+        .confirmationDialog("音画同步", isPresented: $audioSync, titleVisibility: .visible) {
+            Button("声音提前 250 毫秒") { model.setStripchatAudioOffset(model.stripchatAudioOffsetMS - 250) }
+            Button("声音延后 250 毫秒") { model.setStripchatAudioOffset(model.stripchatAudioOffsetMS + 250) }
+            Button("恢复默认") { model.setStripchatAudioOffset(0) }
+        } message: {
+            Text("当前声音偏移 \(model.stripchatAudioOffsetMS) 毫秒。调整后会重新连接直播。")
         }
         .onAppear { model.ready = { library.record(item) }; model.screenDidAppear() }
         .onDisappear { model.screenDidDisappear() }

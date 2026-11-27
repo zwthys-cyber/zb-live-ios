@@ -25,7 +25,7 @@ final class PlaybackTests: XCTestCase {
     }
 
     func testHEVCTransportPlaylistProducesVideoAndAudioTracksOnIOS() async throws {
-        let upstream = URL(string: "http://127.0.0.1:8765/hevc-test.m3u8")!
+        let upstream = URL(string: "http://127.0.0.1:8765/hevc-master.m3u8")!
         let tunnel = PlaybackTunnel()
         defer { tunnel.stop() }
         let local = try await tunnel.open([StreamCandidate(url: upstream, kind: .hevcTransportHLS)], headers: [:])

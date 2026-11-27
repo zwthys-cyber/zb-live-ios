@@ -150,9 +150,21 @@ struct RemotePlaybackScreen: View {
                     .toolbar { ToolbarItem(placement: .topBarLeading) { Button("关闭") { dismiss() } } }
             }
         }.task(id: attempt) {
+            let currentAttempt = attempt
             error = nil
-            do { resolved = try await LiveAPI.shared.playback(item) }
-            catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+            do {
+                let playback = try await LiveAPI.shared.playback(item)
+                if !Task.isCancelled, attempt == currentAttempt, error == nil { resolved = playback }
+            } catch {
+                if !Task.isCancelled, attempt == currentAttempt, self.error == nil { self.error = error.localizedDescription }
+            }
+        }.task(id: attempt) {
+            let currentAttempt = attempt
+            do { try await Task.sleep(for: .seconds(20)) }
+            catch { return }
+            if attempt == currentAttempt, resolved == nil, error == nil {
+                error = "获取直播线路超时，请重新连接。"
+            }
         }
     }
 }
