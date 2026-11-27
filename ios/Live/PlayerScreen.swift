@@ -18,6 +18,7 @@ final class PlaybackModel: NSObject, ObservableObject {
     private var failureObserver: NSObjectProtocol?
     private var didRecord = false
     private var playTask: Task<Void, Never>?
+    private var connectionTimeout: Task<Void, Never>?
     private var tunnel: PlaybackTunnel?
     private var attemptFailed = false
     private var attemptError = ""
@@ -47,6 +48,7 @@ final class PlaybackModel: NSObject, ObservableObject {
 
     func start() {
         playTask?.cancel()
+        connectionTimeout?.cancel()
         tunnel?.stop()
         tunnel = nil
         clearObservations()
@@ -60,12 +62,22 @@ final class PlaybackModel: NSObject, ObservableObject {
             try AVAudioSession.sharedInstance().setActive(true)
         } catch { /* Player status reports playback failures; an audio-session warning needn't stop video. */ }
         playTask = Task { await self.playCurrent() }
+        connectionTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(35)) }
+            catch { return }
+            guard let self, !self.playbackStarted, self.error == nil else { return }
+            self.stop()
+            self.buffering = false
+            self.error = "直播源连接超时，请重新连接。"
+        }
     }
 
     func stop() {
         wantsPlay = false
         playTask?.cancel()
         playTask = nil
+        connectionTimeout?.cancel()
+        connectionTimeout = nil
         tunnel?.stop()
         tunnel = nil
         player.pause()
@@ -155,7 +167,7 @@ final class PlaybackModel: NSObject, ObservableObject {
         var groups: [[StreamCandidate]] = []
         var hls: [StreamCandidate] = []
         for candidate in candidates {
-            if candidate.kind == .hls { hls.append(candidate) }
+            if candidate.kind == .hls || candidate.kind == .hevcTransportHLS { hls.append(candidate) }
             else {
                 if !hls.isEmpty { groups.append(hls); hls = [] }
                 groups.append([candidate])
@@ -190,7 +202,7 @@ final class PlaybackModel: NSObject, ObservableObject {
                     self.attemptFailed = true
                     self.attemptError = self.tunnel?.failureDescription ?? value.error?.localizedDescription ?? "此直播源暂时无法播放。"
                     self.buffering = false
-                    if self.isReady { self.error = self.attemptError }
+                    if self.playbackStarted { self.error = self.attemptError }
                 default: break
                 }
             }
@@ -201,6 +213,7 @@ final class PlaybackModel: NSObject, ObservableObject {
                 switch player.timeControlStatus {
                 case .playing:
                     self.playbackStarted = true
+                    self.connectionTimeout?.cancel()
                     self.buffering = false
                 case .waitingToPlayAtSpecifiedRate:
                     self.buffering = true
@@ -222,7 +235,7 @@ final class PlaybackModel: NSObject, ObservableObject {
                 self.attemptFailed = true
                 self.attemptError = self.tunnel?.failureDescription ?? (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription ?? "播放中断，请重试。"
                 self.buffering = false
-                if self.isReady { self.error = self.attemptError }
+                if self.playbackStarted { self.error = self.attemptError }
             }
         }
         resumeIfNeeded()
@@ -251,11 +264,11 @@ final class PlaybackModel: NSObject, ObservableObject {
         let deadline = Date().addingTimeInterval(18)
         while Date() < deadline {
             if Task.isCancelled { return false }
-            if isReady { return true }
             if attemptFailed { return false }
+            if isReady && playbackStarted { return true }
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
-        return isReady
+        return isReady && playbackStarted
     }
 
     private func clearObservations() {

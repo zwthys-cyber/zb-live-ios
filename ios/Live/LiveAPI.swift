@@ -370,10 +370,12 @@ actor LiveAPI {
         // The original service wraps HLS through live/hls; resolve a fresh URL on
         // every open, including a saved favorite whose earlier stream expired.
         let scStreams = StripchatPlayback.streams(from: data, origins: configuration.stripchatOrigins)
+        let needsTransportCheck = data["platform_code"] as? String == "xiaodaji"
         var seen = Set<StreamCandidate>()
         let streams = scStreams ?? PlaybackPlan.streams(from: data).flatMap { stream in
-            configuration.relayURLs(for: stream.url, preferredBase: preferredBase).map {
-                StreamCandidate(url: $0, kind: stream.kind)
+            let kind = needsTransportCheck && stream.kind == .hls ? StreamKind.hevcTransportHLS : stream.kind
+            return configuration.relayURLs(for: stream.url, preferredBase: preferredBase).map {
+                StreamCandidate(url: $0, kind: kind)
             }
         }.filter { seen.insert($0).inserted }
         guard let url = streams.first?.url else { throw LiveAPIError.noStream }

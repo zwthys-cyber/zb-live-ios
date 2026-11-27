@@ -3,6 +3,7 @@ import CryptoKit
 
 enum StreamKind: String, Codable, Hashable, Sendable {
     case hls
+    case hevcTransportHLS
     case flv
     case stripchat
 

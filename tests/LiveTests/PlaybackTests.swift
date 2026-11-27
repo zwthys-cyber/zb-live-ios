@@ -24,6 +24,32 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(PlaybackPlan.clientBuild, "124")
     }
 
+    func testHEVCTransportPlaylistProducesVideoAndAudioTracksOnIOS() async throws {
+        let upstream = URL(string: "http://127.0.0.1:8765/hevc-test.m3u8")!
+        let tunnel = PlaybackTunnel()
+        defer { tunnel.stop() }
+        let local = try await tunnel.open([StreamCandidate(url: upstream, kind: .hevcTransportHLS)], headers: [:])
+        let (playlist, response) = try await URLSession.shared.data(from: local)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200, String(decoding: playlist, as: UTF8.self))
+        let lines = String(decoding: playlist, as: UTF8.self).split(whereSeparator: \.isNewline)
+        let map = try XCTUnwrap(lines.first { $0.hasPrefix("#EXT-X-MAP:") })
+        let initURL = try XCTUnwrap(HLSRewriter.attribute(String(map), key: "URI").flatMap(URL.init(string:)))
+        let first = try XCTUnwrap(lines.first { $0.hasPrefix("http") })
+        let fragmentURL = try XCTUnwrap(URL(string: String(first)))
+        let (initialization, _) = try await URLSession.shared.data(from: initURL)
+        let (fragment, _) = try await URLSession.shared.data(from: fragmentURL)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try (initialization + fragment).write(to: file)
+        let asset = AVURLAsset(url: file)
+        let video = try await asset.loadTracks(withMediaType: .video)
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        let track = try XCTUnwrap(video.first)
+        let size = try await track.load(.naturalSize)
+        XCTAssertEqual(size, CGSize(width: 320, height: 180))
+        XCTAssertEqual(audio.count, 1)
+    }
+
     func testPlaybackPlanKeepsHLSThenFLVAndDropsProprietaryRelays() throws {
         let data: [String: Any] = [
             "cdn_hls_url": "https://cdn.example/live/a.m3u8?token=1",

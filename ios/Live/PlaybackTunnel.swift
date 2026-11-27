@@ -27,6 +27,8 @@ final class PlaybackTunnel: @unchecked Sendable {
     private var playlistFinal: URL?
     private var warmed: Data?
     private var stripchatMaster: URL?
+    private var checkHEVCTransport = false
+    private var hevcPlaylists: [URL: HEVCPlaylistMode] = [:]
     private var latestFailure: String?
     private let mouflonKeys: [String: String]
     private let segmenter = FLVSegmenter()
@@ -58,9 +60,10 @@ final class PlaybackTunnel: @unchecked Sendable {
         case .flv:
             try await waitForFLV(first.url)
             return endpoint("live.m3u8")
-        case .hls:
+        case .hls, .hevcTransportHLS:
             let loaded = try await sharpest(candidates.map(\.url))
             lock.sync {
+                checkHEVCTransport = first.kind == .hevcTransportHLS
                 playlistSource = loaded.source
                 playlistFinal = loaded.final
                 warmed = loaded.data
@@ -186,13 +189,21 @@ final class PlaybackTunnel: @unchecked Sendable {
                 let playlist = try await currentPlaylist()
                 lock.sync { latestFailure = nil }
                 write(fd, status: 200, type: "application/vnd.apple.mpegurl", body: Data(playlist.utf8), head: method == "HEAD", header: request)
+            } else if route == "hevc-init", parts.count >= 4, let playlist = decode(parts[3]),
+                      case .remux(let data)? = lock.sync({ hevcPlaylists[playlist] }) {
+                write(fd, status: 200, type: "video/mp4", body: data, head: method == "HEAD", header: request)
+            } else if route == "hevc", parts.count >= 4, let upstream = decode(parts[3]) {
+                let (data, http) = try await fetch(upstream)
+                guard (200..<300).contains(http.statusCode) else { throw TunnelError.unavailable(http.statusCode) }
+                let fragment = try HEVCTransport(data).fragment()
+                write(fd, status: 200, type: "video/mp4", body: fragment, head: method == "HEAD", header: request)
             } else if route == "p", parts.count >= 4, let upstream = decode(parts[3]) {
                 let (data, http) = try await fetch(upstream)
                 guard (200..<300).contains(http.statusCode) else { throw TunnelError.unavailable(http.statusCode) }
                 let final = http.url ?? upstream
                 if Self.isPlaylist(data, mime: http.mimeType) {
                     let text = String(decoding: data, as: UTF8.self)
-                    let rewritten = HLSRewriter.rewrite(text, base: final) { self.upstreamProxy($0) }
+                    let rewritten = try await rewritePlaylist(text, base: final)
                     write(fd, status: 200, type: "application/vnd.apple.mpegurl", body: Data(rewritten.utf8), head: method == "HEAD", header: request)
                 } else {
                     write(fd, status: 200, type: Self.mediaType(upstream, data: data, mime: http.mimeType), body: data, head: method == "HEAD", header: request)
@@ -239,7 +250,58 @@ final class PlaybackTunnel: @unchecked Sendable {
             throw TunnelError.notPlaylist
         }
         let text = String(decoding: data, as: UTF8.self)
-        return HLSRewriter.rewrite(text, base: base) { self.upstreamProxy($0) }
+        return try await rewritePlaylist(text, base: base)
+    }
+
+    private enum HEVCPlaylistMode {
+        case passthrough
+        case remux(Data)
+    }
+
+    private func rewritePlaylist(_ text: String, base: URL) async throws -> String {
+        let normal = { HLSRewriter.rewrite(text, base: base) { self.upstreamProxy($0) } }
+        guard lock.sync({ checkHEVCTransport }),
+              text.contains("#EXTINF:"), !text.contains("#EXT-X-STREAM-INF:"),
+              !text.contains("#EXT-X-MAP:"), !text.contains("#EXT-X-BYTERANGE:"),
+              HLSRewriter.isDirectlyPlayable(text) else { return normal() }
+        let rawLines = text.components(separatedBy: .newlines)
+        let mode: HEVCPlaylistMode
+        if let cached = lock.sync({ hevcPlaylists[base] }) {
+            mode = cached
+        } else {
+            let segments = rawLines.compactMap { line -> URL? in
+                let line = line.trimmingCharacters(in: .whitespaces)
+                guard !line.isEmpty, !line.hasPrefix("#") else { return nil }
+                return HLSRewriter.resolve(line, base: base)
+            }
+            mode = try await inspectTransport(segments)
+            lock.sync { hevcPlaylists[base] = mode }
+        }
+        guard case .remux = mode else { return normal() }
+        let initURL = endpoint("hevc-init/\(encode(base))")
+        let source = rawLines.filter { !$0.hasPrefix("#EXT-X-VERSION:") }
+            .map { line in line == "#EXTM3U" ? "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"\(initURL.absoluteString)\"" : line }
+            .joined(separator: "\n")
+        return HLSRewriter.rewrite(source, base: base) { url in
+            if url == initURL { return initURL.absoluteString }
+            return self.endpoint("hevc/\(self.encode(url))").absoluteString
+        }
+    }
+
+    private func inspectTransport(_ segments: [URL]) async throws -> HEVCPlaylistMode {
+        var failure: Error?
+        for segment in segments.suffix(3).reversed() {
+            try Task.checkCancellation()
+            do {
+                let (data, response) = try await fetch(segment, timeout: 6)
+                guard (200..<300).contains(response.statusCode) else { throw TunnelError.unavailable(response.statusCode) }
+                guard HEVCTransport.videoType(in: data) == 0x24 else { return .passthrough }
+                return .remux(try HEVCTransport(data).initialization())
+            } catch { failure = error }
+        }
+        try Task.checkCancellation()
+        if let failure { throw failure }
+        return .passthrough
     }
 
     private func upstreamProxy(_ url: URL) -> String { endpoint("p/\(encode(url))").absoluteString }
