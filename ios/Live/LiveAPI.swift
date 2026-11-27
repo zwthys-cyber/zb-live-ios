@@ -2,12 +2,30 @@ import Foundation
 import CryptoKit
 import Security
 import CommonCrypto
+import ImageIO
 
 struct LiveAPIConfiguration: Sendable {
     var bases: [URL]
     var publicKeyDER: Data
     var stripchatOrigins: [URL] = StripchatPlayback.origins
     var stripchatMetadataOrigin = URL(string: "https://stripchat.com")!
+
+    func relayURLs(for url: URL, preferredBase: URL?) -> [URL] {
+        guard let source = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              bases.contains(where: { $0.host == source.host && $0.scheme == source.scheme && $0.port == source.port }) else {
+            return [url]
+        }
+        var addresses = [URL]()
+        let orderedBases = [preferredBase].compactMap { $0 } + bases
+        for base in orderedBases where base.scheme == source.scheme {
+            var parts = source
+            parts.host = base.host
+            parts.port = base.port
+            if let candidate = parts.url, !addresses.contains(candidate) { addresses.append(candidate) }
+        }
+        return addresses.isEmpty ? [url] : addresses
+    }
+
     static let production = LiveAPIConfiguration(
         bases: ["https://cbg.saaafcsdafvsdgredhdfbxcvxzcvsds.xyz", "https://cbg.saxcvcvnmliotergsdfsdv.xyz"].compactMap(URL.init(string:)),
         publicKeyDER: Data(base64Encoded: "MIIBCgKCAQEAn3e54Fm9rWz7GLQx50UpQEtZeylR/eATPCq32CG8WPqkI0s6+vQmyXCpYGl6QYZScGghl0/HBwrMcBwb4ea6LQw3YpQ0lYA2TT8WnvCF9gYnCcytzhL1EjdTmwWeSmQ6DTPpSUsmb1ZDaa2CVvs9z/ExiuQiqXsfiUfFmzBxrb07UXcorBNXK8TUSdNK7arxEldnxv6SG9knZkPs52LSCu0pHB2QVQlC4IkVIUFyVwQcQh6qXKchXf59e3DPaqIgukirg/6mZYVAgboh9DRAp326qcRTTnEjJIFReULntVqkOsvePfbOwmxoUuWaXXdPfn/Cg/goY1NsocLqX5MYLQIDAQAB")!)
@@ -166,13 +184,17 @@ struct RemoteRoom: Identifiable, Sendable {
     let image: URL?
     let online: Int
     let media: URL?
+    let isStripchat: Bool
     let stripchatID: String?
+    let username: String
     init?(_ data: [String: Any], platformCode: String = "") {
         guard let rawID = data["id"] else { return nil }
         id = String(describing: rawID)
         name = data["name"] as? String ?? "直播间"
+        username = data["username"] as? String ?? name
         let isSC = StripchatPlayback.isPlatform(data["platform_code"] as? String ?? "")
             || StripchatPlayback.isPlatform(platformCode)
+        isStripchat = isSC
         stripchatID = isSC ? StripchatPlayback.roomID(from: data) : nil
         image = Self.coverURL(in: data, fields: isSC
             ? ["previewUrl", "previewUrlThumbSmall", "cover", "image", "img"]
@@ -182,12 +204,14 @@ struct RemoteRoom: Identifiable, Sendable {
         media = (data["cdn_hls_url"] as? String).flatMap { try? LinkValidator.parse($0) }
     }
     static func coverURL(in data: [String: Any], fields: [String]) -> URL? {
-        for field in fields {
-            guard let value = data[field] as? String else { continue }
+        coverURLs(in: data, fields: fields).first
+    }
+    static func coverURLs(in data: [String: Any], fields: [String]) -> [URL] {
+        fields.compactMap { field in
+            guard let value = data[field] as? String else { return nil }
             let raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let url = try? LinkValidator.parse(raw.hasPrefix("//") ? "https:" + raw : raw) { return url }
+            return try? LinkValidator.parse(raw.hasPrefix("//") ? "https:" + raw : raw)
         }
-        return nil
     }
     static func stripchatSnapshot(in data: [String: Any], roomID: String) -> URL? {
         if let status = data["status"] as? String, status != "public" { return nil }
@@ -241,6 +265,7 @@ actor LiveAPI {
     private var ticket = "", token = ""
     private var expires: TimeInterval = 0
     private var refreshing: Task<Void, Error>?
+    private var preferredBase: URL?
 
     init(configuration: LiveAPIConfiguration, session: URLSession = .shared, device: String? = nil) {
         self.configuration = configuration; self.session = session
@@ -284,17 +309,58 @@ actor LiveAPI {
         guard let data = response["data"] as? [String: Any], let rows = data["rooms"] as? [[String: Any]] else { throw LiveAPIError.invalidResponse }
         return rows.compactMap { RemoteRoom($0, platformCode: platformCode) }
     }
-    func stripchatCover(roomID: String) async throws -> URL? {
-        let endpoint = configuration.stripchatMetadataOrigin.appendingPathComponent("api/front/v2/models/\(roomID)/cam")
-        let request = URLRequest(url: endpoint, timeoutInterval: 8)
-        let (body, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let root = try JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let wrapper = root["user"] as? [String: Any],
-              let user = wrapper["user"] as? [String: Any] else { return nil }
-        return RemoteRoom.coverURL(in: user, fields: ["previewUrl", "previewUrlThumbSmall"])
-            ?? RemoteRoom.stripchatSnapshot(in: user, roomID: roomID)
-            ?? RemoteRoom.coverURL(in: user, fields: ["avatarUrl"])
+    func stripchatCover(for room: RemoteRoom) async -> Data? {
+        let listed = room.image.map { configuration.relayURLs(for: $0, preferredBase: preferredBase) } ?? []
+        for url in listed {
+            if let image = await coverImage(at: url) { return image }
+        }
+        guard !Task.isCancelled else { return nil }
+        var roomID = room.stripchatID
+        var user = await stripchatUser(roomID: roomID)
+        if user == nil, room.username.range(of: "^[A-Za-z0-9_-]{1,80}$", options: .regularExpression) != nil,
+           let broadcast = await stripchatMetadata("api/front/v1/broadcasts/\(room.username)")?["item"] as? [String: Any],
+           let resolved = StripchatPlayback.roomID(from: ["id": broadcast["modelId"] ?? ""]),
+           resolved != roomID {
+            roomID = resolved
+            user = await stripchatUser(roomID: resolved) ?? broadcast
+        }
+        guard let roomID, let user else { return nil }
+        var urls = RemoteRoom.coverURLs(in: user, fields: ["previewUrlThumbSmall", "previewUrl"])
+        if let snapshot = RemoteRoom.stripchatSnapshot(in: user, roomID: roomID) { urls.append(snapshot) }
+        urls += RemoteRoom.coverURLs(in: user, fields: ["avatarUrl"])
+        var attempted = Set(listed)
+        for url in urls where attempted.insert(url).inserted {
+            if let image = await coverImage(at: url) { return image }
+        }
+        return nil
+    }
+    private func stripchatUser(roomID: String?) async -> [String: Any]? {
+        guard let roomID, let root = await stripchatMetadata("api/front/v2/models/\(roomID)/cam"),
+              let wrapper = root["user"] as? [String: Any] else { return nil }
+        return wrapper["user"] as? [String: Any]
+    }
+    private func stripchatMetadata(_ path: String) async -> [String: Any]? {
+        guard !Task.isCancelled else { return nil }
+        let origin = configuration.stripchatMetadataOrigin
+        var request = URLRequest(url: origin.appendingPathComponent(path), timeoutInterval: 8)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
+        request.setValue("https://stripchat.com/", forHTTPHeaderField: "Referer")
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        guard let (body, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+    }
+    private func coverImage(at url: URL) async -> Data? {
+        guard !Task.isCancelled else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.setValue("image/*", forHTTPHeaderField: "Accept")
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let image = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(image) > 0 else { return nil }
+        return data
     }
     func playback(_ item: LiveItem) async throws -> LiveItem {
         guard let id = item.roomID else { return item }
@@ -304,7 +370,12 @@ actor LiveAPI {
         // The original service wraps HLS through live/hls; resolve a fresh URL on
         // every open, including a saved favorite whose earlier stream expired.
         let scStreams = StripchatPlayback.streams(from: data, origins: configuration.stripchatOrigins)
-        let streams = scStreams ?? PlaybackPlan.streams(from: data)
+        var seen = Set<StreamCandidate>()
+        let streams = scStreams ?? PlaybackPlan.streams(from: data).flatMap { stream in
+            configuration.relayURLs(for: stream.url, preferredBase: preferredBase).map {
+                StreamCandidate(url: $0, kind: stream.kind)
+            }
+        }.filter { seen.insert($0).inserted }
         guard let url = streams.first?.url else { throw LiveAPIError.noStream }
         var headers = data["headers"] as? [String: String] ?? [:]
         if let agent = data["user_agent"] as? String, !agent.isEmpty { headers["User-Agent"] = agent }
@@ -325,7 +396,9 @@ actor LiveAPI {
     }
     private func request(_ route: String, params: [String: String] = [:]) async throws -> [String: Any] {
         var lastError: Error = LiveAPIError.invalidResponse
-        for base in configuration.bases {
+        let bases = configuration.bases
+        let orderedBases = preferredBase.map { preferred in [preferred] + bases.filter { $0 != preferred } } ?? bases
+        for base in orderedBases {
             try Task.checkCancellation()
             do {
                 var url = URLComponents(url: base.appendingPathComponent("api.php"), resolvingAgainstBaseURL: false)!
@@ -347,6 +420,7 @@ actor LiveAPI {
                 let decoded = try LiveAPICrypto.decode(body, sessionKey: transportKey ?? Data())
                 let code = decoded["code"] as? Int ?? Int(decoded["code"] as? String ?? "") ?? 0
                 guard code == 0 || code == 200 else { throw LiveAPIError.server(code, decoded["msg"] as? String ?? "直播请求失败。") }
+                preferredBase = base
                 return decoded
             } catch is CancellationError { throw CancellationError() }
             catch LiveAPIError.server(let code, let message) { throw LiveAPIError.server(code, message) }

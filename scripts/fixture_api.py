@@ -81,6 +81,11 @@ def serve(handler):
                 if params.get('id') == sc_room['id']:
                     respond(handler, 0, {**sc_room, 'user_agent': 'Live-SC-Fixture'}, session_key=key)
                     return True
+                if params.get('id') == 'ww_fixture':
+                    respond(handler, 0, {'id': 'ww_fixture', 'platform_code': 'wanwu',
+                                        'flv_url': 'http://127.0.0.1:1/ww/wanwu.flv?id=fixture%2B1'},
+                            session_key=key)
+                    return True
                 assert params.get('id') == '38_fixture'
                 if device not in RETRIED:
                     # Prove that an expired session is renewed once, without a loop.

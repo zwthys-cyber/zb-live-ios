@@ -66,6 +66,11 @@ final class LiveUITests: XCTestCase {
         XCTAssertTrue(player.waitForExistence(timeout: 20))
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "已就绪"), object: player)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 25), .completed)
+        app.buttons["playerFullscreen"].tap()
+        let exitFullScreen = app.buttons["exitPlayerFullscreen"]
+        XCTAssertTrue(exitFullScreen.waitForExistence(timeout: 5))
+        XCTAssertEqual(player.value as? String, "已就绪")
+        exitFullScreen.tap()
         app.buttons["收藏视频"].tap()
         app.buttons["关闭播放"].tap()
         app.tabBars.buttons["收藏"].tap()

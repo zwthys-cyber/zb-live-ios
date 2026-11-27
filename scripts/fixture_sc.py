@@ -36,8 +36,18 @@ def serve(handler, fixture_root):
     origin = 'http://127.0.0.1:' + str(handler.server.server_port)
     rotating_master = parsed.path == '/sc/hls/90002/master/90002_auto.m3u8'
     if parsed.path == '/sc/api/front/v2/models/90001/cam':
-        body = {'user': {'user': {'previewUrl': origin + '/sc/cover.png'}}}
-        send(handler, 200, json.dumps(body), 'application/json')
+        if (handler.headers.get('Accept') == 'application/json'
+                and handler.headers.get('X-Requested-With') == 'XMLHttpRequest'
+                and handler.headers.get('Referer') == 'https://stripchat.com/'):
+            user = {'previewUrlThumbSmall': origin + '/sc/broken-cover',
+                    'previewUrl': origin + '/sc/cover.png'}
+            send(handler, 200, json.dumps({'user': {'user': user}}), 'application/json')
+        else:
+            send(handler, 200, '<html>Open in browser</html>', 'text/html')
+    elif parsed.path == '/sc/api/front/v1/broadcasts/fixture-fallback':
+        send(handler, 200, json.dumps({'item': {'modelId': 90001}}), 'application/json')
+    elif parsed.path == '/sc/broken-cover':
+        send(handler, 200, '<html>Image unavailable</html>', 'text/html')
     elif parsed.path == '/sc/cover.png':
         icon = fixture_root.parent.parent / 'ios/Live/Assets.xcassets/AppIcon.appiconset/AppIcon.png'
         send(handler, 200, icon.read_bytes(), 'image/png')

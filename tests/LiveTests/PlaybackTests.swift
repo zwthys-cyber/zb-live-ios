@@ -1,7 +1,24 @@
 import XCTest
+import AVFoundation
 @testable import Live
 
 final class PlaybackTests: XCTestCase {
+    @MainActor
+    func testSystemFullScreenKeepsPlayerItemAttached() {
+        let url = URL(string: "http://127.0.0.1:8765/sample.m3u8")!
+        let model = PlaybackModel(item: LiveItem(name: "Fixture", url: url))
+        let playerItem = AVPlayerItem(url: url)
+        model.player.replaceCurrentItem(with: playerItem)
+
+        model.setSystemFullScreen(true)
+        model.screenDidDisappear()
+        XCTAssertTrue(model.player.currentItem === playerItem)
+
+        model.setSystemFullScreen(false)
+        model.screenDidDisappear()
+        XCTAssertNil(model.player.currentItem)
+    }
+
     func testClientIdentifiesAsCurrentServiceRelease() {
         XCTAssertEqual(PlaybackPlan.clientVersion, "1.1.14")
         XCTAssertEqual(PlaybackPlan.clientBuild, "124")

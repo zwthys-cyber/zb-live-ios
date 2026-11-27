@@ -52,11 +52,34 @@ final class LiveAPITests: XCTestCase {
         let rooms = try await api.rooms(platformID: "11", platformCode: "sc_fixture")
         let room = try XCTUnwrap(rooms.first)
         XCTAssertNil(room.image)
-        let fallback = try await api.stripchatCover(roomID: XCTUnwrap(room.stripchatID))
-        let url = try XCTUnwrap(fallback)
-        let (image, response) = try await URLSession.shared.data(from: url)
-        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let fallback = await api.stripchatCover(for: room)
+        let image = try XCTUnwrap(fallback)
         XCTAssertEqual(Array(image.prefix(8)), [137, 80, 78, 71, 13, 10, 26, 10])
+    }
+
+    func testSCCoverResolvesUsernameWhenRoomLacksNumericID() async throws {
+        let api = LiveAPI(configuration: .fixture)
+        let room = try XCTUnwrap(RemoteRoom(["id": "sc_fixture", "username": "fixture-fallback"], platformCode: "sc"))
+        XCTAssertNil(room.stripchatID)
+        let fallback = await api.stripchatCover(for: room)
+        XCTAssertNotNil(fallback)
+    }
+
+    func testManagedRelayUsesReachableAPIOriginAndKeepsOriginalAsFallback() async throws {
+        var settings = LiveAPIConfiguration.fixture
+        let oldOrigin = URL(string: "http://127.0.0.1:1")!
+        settings.bases.insert(oldOrigin, at: 0)
+        let api = LiveAPI(configuration: settings)
+        let room = LiveItem(name: "玩物", url: oldOrigin, kind: .media, roomID: "ww_fixture")
+        let item = try await api.playback(room)
+        let candidates = try XCTUnwrap(item.streams)
+        XCTAssertEqual(candidates.map(\.kind), [.flv, .flv])
+        XCTAssertEqual(candidates.map { $0.url.absoluteString }, [
+            "http://127.0.0.1:8765/ww/wanwu.flv?id=fixture%2B1",
+            "http://127.0.0.1:1/ww/wanwu.flv?id=fixture%2B1"
+        ])
+        let outside = URL(string: "https://example.com/wanwu.flv")!
+        XCTAssertEqual(settings.relayURLs(for: outside, preferredBase: settings.bases.last), [outside])
     }
 
     func testSavedRoomIdentitySurvivesStreamURLRefreshAndOldItemsDecode() throws {

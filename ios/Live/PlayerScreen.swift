@@ -23,9 +23,27 @@ final class PlaybackModel: NSObject, ObservableObject {
     private var attemptError = ""
     private var wantsPlay = false
     private var holdPlayback = false
+    private var systemFullScreen = false
     private var lastResume = Date.distantPast
 
     init(item: LiveItem) { self.item = item; super.init() }
+
+    func screenDidAppear() {
+        if !wantsPlay { start() }
+    }
+
+    func screenDidDisappear() {
+        if !systemFullScreen { stop() }
+    }
+
+    func setSystemFullScreen(_ active: Bool) {
+        systemFullScreen = active
+    }
+
+    func restorePlaybackAfterFullScreen(_ wasPlaying: Bool) {
+        guard wasPlaying, wantsPlay, !holdPlayback, player.currentItem != nil else { return }
+        if player.timeControlStatus == .paused { player.play() }
+    }
 
     func start() {
         playTask?.cancel()
@@ -76,6 +94,7 @@ final class PlaybackModel: NSObject, ObservableObject {
             return
         }
         var last = "此直播源暂时无法播放。"
+        var serverFailure: String?
         for group in Self.grouped(candidates) {
             if Task.isCancelled { return }
             buffering = true
@@ -98,14 +117,24 @@ final class PlaybackModel: NSObject, ObservableObject {
                         if await waitUntilReady() || Task.isCancelled { return }
                         last = attemptError.isEmpty ? tunnelError.localizedDescription : attemptError
                     }
-                } else { last = tunnelError.localizedDescription }
+                } else {
+                    last = tunnelError.localizedDescription
+                    if case .unavailable(let status) = tunnelError, status > 0, serverFailure == nil {
+                        serverFailure = last
+                    }
+                }
+            } catch let transport as URLError where [
+                .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+                .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid
+            ].contains(transport.code) {
+                last = "无法与直播线路建立安全连接。"
             } catch let playbackError {
                 last = playbackError.localizedDescription
             }
             tunnel.stop()
         }
         if !Task.isCancelled {
-            self.error = last
+            self.error = serverFailure ?? last
             buffering = false
         }
     }
@@ -255,9 +284,27 @@ private struct NativePlayer: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {}
     func makeCoordinator() -> Coordinator { Coordinator(model: model) }
 
+    @MainActor
     class Coordinator: NSObject, AVPlayerViewControllerDelegate {
         let model: PlaybackModel
         init(model: PlaybackModel) { self.model = model }
+        func playerViewController(_ playerViewController: AVPlayerViewController,
+                                  willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
+            let wasPlaying = model.player.timeControlStatus != .paused
+            model.setSystemFullScreen(true)
+            coordinator.animate(alongsideTransition: nil) { [model] context in
+                if context.isCancelled { model.setSystemFullScreen(false) }
+                model.restorePlaybackAfterFullScreen(wasPlaying)
+            }
+        }
+        func playerViewController(_ playerViewController: AVPlayerViewController,
+                                  willEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
+            let wasPlaying = model.player.timeControlStatus != .paused
+            coordinator.animate(alongsideTransition: nil) { [model] context in
+                if !context.isCancelled { model.setSystemFullScreen(false) }
+                model.restorePlaybackAfterFullScreen(wasPlaying)
+            }
+        }
         func playerViewControllerDidStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
             Task { @MainActor [weak model] in model?.pipActive = true }
         }
@@ -275,6 +322,7 @@ struct PlayerScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var library: LibraryStore
     @StateObject private var model: PlaybackModel
+    @State private var fullScreen = false
 
     init(item: LiveItem, onReconnect: (() -> Void)? = nil) {
         self.item = item; self.onReconnect = onReconnect
@@ -284,7 +332,7 @@ struct PlayerScreen: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            NativePlayer(model: model).ignoresSafeArea(edges: .bottom)
+            NativePlayer(model: model).ignoresSafeArea(fullScreen ? .all : .container, edges: fullScreen ? .all : .bottom)
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("视频播放器")
                 .accessibilityValue(model.isReady ? "已就绪" : "连接中")
@@ -296,23 +344,40 @@ struct PlayerScreen: View {
             if let error = model.error {
                 VStack(spacing: 16) {
                     QuietEmpty(symbol: "play.slash", title: "暂时无法播放", detail: error)
-                    Button("重新连接") { if let onReconnect { onReconnect() } else { model.start() } }.buttonStyle(.borderedProminent).foregroundStyle(Theme.background)
+                    Button("重新连接") {
+                        if let onReconnect { model.stop(); onReconnect() }
+                        else { model.start() }
+                    }.buttonStyle(.borderedProminent).foregroundStyle(Theme.background)
                     Button("在 Safari 中打开") { UIApplication.shared.open(item.url) }.buttonStyle(.bordered)
                     Text("直播地址可能已过期，或需要网站登录、特殊播放器。可以返回平台网页继续观看。")
                         .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal, 24)
                 }.frame(maxWidth: 520).frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.background)
             }
         }
+        .overlay(alignment: .topTrailing) {
+            if fullScreen {
+                Button("退出全屏", systemImage: "arrow.down.right.and.arrow.up.left") { fullScreen = false }
+                    .labelStyle(.iconOnly).font(.headline).foregroundStyle(.white)
+                    .frame(width: 48, height: 48).background(.black.opacity(0.65), in: Circle())
+                    .padding(12).accessibilityIdentifier("exitPlayerFullscreen")
+            }
+        }
         .navigationTitle(item.name).navigationBarTitleDisplayMode(.inline)
+        .toolbar(fullScreen ? .hidden : .visible, for: .navigationBar)
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) { Button("关闭", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly).accessibilityLabel("关闭播放") }
+            ToolbarItem(placement: .topBarLeading) {
+                Button("关闭", systemImage: "xmark") { model.stop(); dismiss() }.labelStyle(.iconOnly).accessibilityLabel("关闭播放")
+            }
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("全屏", systemImage: "arrow.up.left.and.arrow.down.right") { fullScreen = true }
+                    .labelStyle(.iconOnly).accessibilityIdentifier("playerFullscreen")
+                    .disabled(!model.isReady || model.error != nil)
                 Button { library.toggleFavorite(item) } label: { Image(systemName: library.isFavorite(item) ? "heart.fill" : "heart") }.accessibilityLabel("收藏视频")
                 ShareLink(item: item.url)
             }
         }
-        .onAppear { model.ready = { library.record(item) }; model.start() }
-        .onDisappear { model.stop() }
+        .onAppear { model.ready = { library.record(item) }; model.screenDidAppear() }
+        .onDisappear { model.screenDidDisappear() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background, !library.backgroundAudio, !model.pipActive { model.holdForBackground() }
             else if phase == .active { model.resumeAfterBackground() }

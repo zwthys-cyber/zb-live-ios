@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct LiveDirectoryView: View {
     @State private var platforms: [RemotePlatform] = []
@@ -76,7 +77,7 @@ struct RemoteRoomsView: View {
                             router.open(room.item(platform: platform, fallback: LiveAPIConfiguration.production.bases[0]))
                         } label: {
                             VStack(alignment: .leading, spacing: 10) {
-                                RemoteCover(url: room.image, height: 180, stripchatID: room.stripchatID)
+                                RemoteCover(url: room.image, height: 180, stripchatRoom: room.isStripchat ? room : nil)
                                 Text(room.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
                                 Label("进入直播", systemImage: "play.fill").font(.caption2).foregroundStyle(Theme.accent)
                             }.padding(12).background(Theme.surface, in: RoundedRectangle(cornerRadius: 20))
@@ -103,32 +104,25 @@ struct RemoteRoomsView: View {
 private struct RemoteCover: View {
     let url: URL?
     let height: CGFloat
-    var stripchatID: String? = nil
-    @State private var fallbackURL: URL?
+    var stripchatRoom: RemoteRoom? = nil
+    @State private var stripchatImage: UIImage?
 
     var body: some View {
         GeometryReader { frame in
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .success(let image): image.resizable().scaledToFill()
-                case .failure: fallback
-                default:
-                    if url == nil { fallback }
-                    else { placeholder }
+            Group {
+                if let room = stripchatRoom {
+                    Group {
+                        if let stripchatImage { Image(uiImage: stripchatImage).resizable().scaledToFill() }
+                        else { placeholder }
+                    }.task(id: room.id + (room.image?.absoluteString ?? "")) {
+                        let data = await LiveAPI.shared.stripchatCover(for: room)
+                        if !Task.isCancelled { stripchatImage = data.flatMap { UIImage(data: $0) } }
+                    }
+                } else {
+                    AsyncImage(url: url) { image in image.resizable().scaledToFill() } placeholder: { placeholder }
                 }
             }.frame(width: frame.size.width, height: height).clipped()
         }.frame(height: height).clipShape(RoundedRectangle(cornerRadius: 14)).accessibilityHidden(true)
-    }
-
-    private var fallback: some View {
-        AsyncImage(url: fallbackURL) { image in image.resizable().scaledToFill() } placeholder: {
-            placeholder
-        }.task(id: stripchatID) {
-            fallbackURL = nil
-            guard let stripchatID else { return }
-            let preview = try? await LiveAPI.shared.stripchatCover(roomID: stripchatID)
-            if !Task.isCancelled { fallbackURL = preview }
-        }
     }
 
     private var placeholder: some View {
