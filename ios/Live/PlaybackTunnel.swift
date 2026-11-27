@@ -67,8 +67,8 @@ final class PlaybackTunnel: @unchecked Sendable {
             }
             return endpoint("root.m3u8")
         case .stripchat:
-            let master = StripchatPlayback.originalMaster(for: first.url) ?? first.url
-            let loaded = try await loadStripchat(master)
+            let masters = candidates.map { StripchatPlayback.originalMaster(for: $0.url) ?? $0.url }
+            let (master, loaded) = try await bestStripchat(masters)
             lock.sync {
                 stripchatMaster = master
                 playlistSource = loaded.source
@@ -289,17 +289,66 @@ final class PlaybackTunnel: @unchecked Sendable {
 
     private struct LoadedPlaylist: Sendable { var data: Data; var source: URL; var final: URL }
 
-    private func loadStripchat(_ master: URL) async throws -> LoadedPlaylist {
-        let loaded = try await loadPlaylist(master, allowUnwrap: false)
+    private struct StripchatSelection: Sendable {
+        let master: URL
+        let variant: HLSRewriter.Variant
+        let schemes: [MouflonPlaylist.Scheme?]
+    }
+
+    private func bestStripchat(_ masters: [URL]) async throws -> (URL, LoadedPlaylist) {
+        if masters.count == 1, let master = masters.first {
+            return (master, try await loadStripchat(master))
+        }
+        let results = await withTaskGroup(of: (Int, Result<StripchatSelection, Error>).self) { group in
+            for (index, master) in masters.enumerated() {
+                group.addTask {
+                    do { return (index, .success(try await self.inspectStripchat(master, timeout: 8))) }
+                    catch { return (index, .failure(error)) }
+                }
+            }
+            var results: [(Int, Result<StripchatSelection, Error>)] = []
+            for await result in group { results.append(result) }
+            return results.sorted { $0.0 < $1.0 }
+        }
+        let choices = results.compactMap { entry in
+            (try? entry.1.get()).map { (entry.0, $0) }
+        }.sorted { lhs, rhs in
+            let left = HLSRewriter.quality(lhs.1.variant)
+            let right = HLSRewriter.quality(rhs.1.variant)
+            return left == right ? lhs.0 < rhs.0 : left > right
+        }
+        var failure: Error = StripchatPlaybackError.unavailable
+        if let first = results.first, case .failure(let error) = first.1 { failure = error }
+        for (_, choice) in choices {
+            try Task.checkCancellation()
+            do { return (choice.master, try await loadStripchat(choice)) }
+            catch is CancellationError { throw CancellationError() }
+            catch { failure = error }
+        }
+        try Task.checkCancellation()
+        throw failure
+    }
+
+    private func inspectStripchat(_ master: URL, timeout: TimeInterval = 20) async throws -> StripchatSelection {
+        let loaded = try await loadPlaylist(master, allowUnwrap: false, timeout: timeout)
         let text = String(decoding: loaded.data, as: UTF8.self)
         let scheme = try MouflonPlaylist.negotiate(text, keys: mouflonKeys)
         guard let best = HLSRewriter.highestVariant(in: text, base: loaded.final) else { throw StripchatPlaybackError.noVariant }
         let schemes = MouflonPlaylist.schemes(in: text).filter { mouflonKeys[$0.keyID] != nil }
         let choices: [MouflonPlaylist.Scheme?] = schemes.isEmpty ? [scheme] : schemes.prefix(3).map { Optional($0) }
-        for (index, choice) in choices.enumerated() {
-            let url = try MouflonPlaylist.applying(choice, to: best.url)
+        return StripchatSelection(master: master, variant: best, schemes: choices)
+    }
+
+    private func loadStripchat(_ master: URL) async throws -> LoadedPlaylist {
+        let selection = try await inspectStripchat(master)
+        return try await loadStripchat(selection)
+    }
+
+    private func loadStripchat(_ selection: StripchatSelection) async throws -> LoadedPlaylist {
+        for (index, choice) in selection.schemes.enumerated() {
+            let url = try MouflonPlaylist.applying(choice, to: selection.variant.url)
             do { return try await loadStripchatMedia(url) }
-            catch StripchatPlaybackError.unavailable where index + 1 < choices.count { continue }
+            catch StripchatPlaybackError.unavailable where index + 1 < selection.schemes.count { continue }
         }
         throw StripchatPlaybackError.unavailable
     }
@@ -408,9 +457,9 @@ final class PlaybackTunnel: @unchecked Sendable {
         }
     }
 
-    private func loadPlaylist(_ url: URL, allowUnwrap: Bool) async throws -> LoadedPlaylist {
+    private func loadPlaylist(_ url: URL, allowUnwrap: Bool, timeout: TimeInterval = 20) async throws -> LoadedPlaylist {
         if allowUnwrap { return try await resolve(url) }
-        let (data, http) = try await fetch(url, timeout: 20)
+        let (data, http) = try await fetch(url, timeout: timeout)
         guard (200..<300).contains(http.statusCode) else { throw TunnelError.unavailable(http.statusCode) }
         guard Self.isPlaylist(data, mime: http.mimeType) else { throw TunnelError.notPlaylist }
         return LoadedPlaylist(data: data, source: url, final: http.url ?? url)

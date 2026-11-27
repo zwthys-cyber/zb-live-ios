@@ -36,6 +36,29 @@ final class LiveAPITests: XCTestCase {
         XCTAssertEqual(Data(base64Encoded: wrapped)?.count, 256)
         XCTAssertThrowsError(try LiveAPICrypto.wrap(Data(0..<16), publicKeyDER: Data()))
     }
+    func testSCCoverUsesPlatformPreviewOrSnapshot() throws {
+        let row: [String: Any] = ["id": "11_90001", "previewUrl": "invalid",
+                                  "previewUrlThumbSmall": "//img.example/preview.webp", "snapshotTimestamp": 12345]
+        let room = try XCTUnwrap(RemoteRoom(row, platformCode: "sc_chinese"))
+        XCTAssertEqual(room.stripchatID, "90001")
+        XCTAssertEqual(room.image?.absoluteString, "https://img.example/preview.webp")
+        XCTAssertNil(RemoteRoom(row, platformCode: "fixture")?.image)
+        XCTAssertEqual(RemoteRoom(["id": "11_90001", "snapshotTimestamp": 12345], platformCode: "sc")?.image?.path,
+                       "/thumbs/12345/90001_webp")
+    }
+
+    func testSCCoverCanBeFetchedWhenMissingFromRoomListing() async throws {
+        let api = LiveAPI(configuration: .fixture)
+        let rooms = try await api.rooms(platformID: "11", platformCode: "sc_fixture")
+        let room = try XCTUnwrap(rooms.first)
+        XCTAssertNil(room.image)
+        let fallback = try await api.stripchatCover(roomID: XCTUnwrap(room.stripchatID))
+        let url = try XCTUnwrap(fallback)
+        let (image, response) = try await URLSession.shared.data(from: url)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(Array(image.prefix(8)), [137, 80, 78, 71, 13, 10, 26, 10])
+    }
+
     func testSavedRoomIdentitySurvivesStreamURLRefreshAndOldItemsDecode() throws {
         let old = Data(#"{"name":"old","url":"https://example.com/old.m3u8","kind":"media","group":"test"}"#.utf8)
         let legacy = try JSONDecoder().decode(LiveItem.self, from: old)

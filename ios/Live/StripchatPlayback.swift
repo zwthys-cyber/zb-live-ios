@@ -17,12 +17,20 @@ enum StripchatPlaybackError: LocalizedError, Equatable {
 enum StripchatPlayback {
     static let origins = ["https://edge-hls.doppiocdn.com", "https://edge-hls.doppiocdn.net"].compactMap(URL.init(string:))
 
+    static func isPlatform(_ code: String) -> Bool {
+        let code = code.lowercased()
+        return code == "sc" || code.hasPrefix("sc_") || code == "stripchat"
+    }
+
+    static func roomID(from data: [String: Any]) -> String? {
+        let candidates = [data["chat_room_id"].map { String(describing: $0) },
+                          data["id"].flatMap { String(describing: $0).split(separator: "_").last.map(String.init) }]
+        return candidates.compactMap { $0 }.first(where: validID)
+    }
+
     static func streams(from data: [String: Any], origins: [URL] = StripchatPlayback.origins) -> [StreamCandidate]? {
-        let code = (data["platform_code"] as? String ?? "").lowercased()
-        guard code.hasPrefix("sc_") || code == "stripchat" else { return nil }
-        let id = data["chat_room_id"].map { String(describing: $0) }
-            ?? (data["id"] as? String)?.split(separator: "_").last.map(String.init)
-        guard let id, validID(id) else { return [] }
+        guard isPlatform(data["platform_code"] as? String ?? "") else { return nil }
+        guard let id = roomID(from: data) else { return [] }
         return origins.map { StreamCandidate(url: master(id: id, origin: $0), kind: .stripchat) }
     }
 

@@ -41,6 +41,25 @@ final class StripchatPlaybackTests: XCTestCase {
         XCTAssertEqual(HLSRewriter.pixels(variant.info), 720 * 960)
         let higher = playlist + "\n#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160\n4k.m3u8\n"
         XCTAssertEqual(HLSRewriter.highestVariant(in: higher, base: base)?.url.lastPathComponent, "4k.m3u8")
+        let smoother = higher + "#EXT-X-STREAM-INF:BANDWIDTH=11000000,RESOLUTION=3840x2160,FRAME-RATE=59.94\n4k60.m3u8\n"
+        XCTAssertEqual(HLSRewriter.highestVariant(in: smoother, base: base)?.url.lastPathComponent, "4k60.m3u8")
+    }
+
+    func testHigherResolutionOnBackupCDNWinsOverPlayablePrimary() async throws {
+        let tunnel = PlaybackTunnel(mouflonKeys: MouflonPlaylist.fixtureKeys)
+        defer { tunnel.stop() }
+        let candidates = LiveAPIConfiguration.fixture.stripchatOrigins.map {
+            StreamCandidate(url: StripchatPlayback.master(id: "90001", origin: $0), kind: .stripchat)
+        }
+        let local = try await tunnel.open(candidates, headers: ["Origin": "https://stripchat.com"])
+        let (body, response) = try await URLSession.shared.data(from: local)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let manifest = String(decoding: body, as: UTF8.self)
+        let sourceURL = try XCTUnwrap(manifest.split(separator: "\n").first { $0.hasPrefix("http") })
+        let (segment, _) = try await URLSession.shared.data(from: XCTUnwrap(URL(string: String(sourceURL))))
+        let (expected, _) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:8765/sc/media/90001_0_fixtureSegment_12345.ts")!)
+        XCTAssertEqual(segment, expected)
+        XCTAssertTrue(manifest.contains("#EXTINF:2.0,"))
     }
 
     func testNegotiationSkipsUnknownRetiredDescriptorAndPreservesQuery() throws {

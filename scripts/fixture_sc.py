@@ -1,6 +1,7 @@
 """Synthetic SC original-quality/MOUFLON fixtures; never contact a live platform."""
 import base64
 import hashlib
+import json
 import re
 from urllib.parse import parse_qs, urlsplit
 
@@ -34,7 +35,19 @@ def serve(handler, fixture_root):
         return False
     origin = 'http://127.0.0.1:' + str(handler.server.server_port)
     rotating_master = parsed.path == '/sc/hls/90002/master/90002_auto.m3u8'
-    if parsed.path == '/sc/hls/90001/master/90001_auto.m3u8' or rotating_master:
+    if parsed.path == '/sc/api/front/v2/models/90001/cam':
+        body = {'user': {'user': {'previewUrl': origin + '/sc/cover.png'}}}
+        send(handler, 200, json.dumps(body), 'application/json')
+    elif parsed.path == '/sc/cover.png':
+        icon = fixture_root.parent.parent / 'ios/Live/Assets.xcassets/AppIcon.appiconset/AppIcon.png'
+        send(handler, 200, icon.read_bytes(), 'image/png')
+    elif parsed.path == '/sc/primary/hls/90001/master/90001_auto.m3u8':
+        send(handler, 200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=360x480\n/sc/primary/media.m3u8\n')
+    elif parsed.path == '/sc/primary/media.m3u8':
+        # A valid lower playlist that would win if only the first CDN were considered.
+        manifest = (fixture_root / 'sample.m3u8').read_text()
+        send(handler, 200, manifest.replace('segment', '/segment'))
+    elif parsed.path == '/sc/hls/90001/master/90001_auto.m3u8' or rotating_master:
         key_id = ROTATED_KEY_ID if rotating_master and ROTATION['retired'] else KEY_ID
         media_path = '/sc/rotation/source.m3u8' if rotating_master else '/sc/source.m3u8'
         send(handler, 200, f'''#EXTM3U
@@ -49,7 +62,6 @@ def serve(handler, fixture_root):
 {origin}/sc/low.m3u8
 ''')
     elif parsed.path in ['/sc/rotation/state', '/sc/rotation/reset']:
-        import json
         if parsed.path.endswith('/reset'):
             ROTATION.update(retired=False, old_reads=0, new_reads=0)
         send(handler, 200, json.dumps(ROTATION), 'application/json')

@@ -1,7 +1,7 @@
 import Foundation
 
 enum HLSRewriter {
-    struct Variant {
+    struct Variant: Sendable {
         let info: String
         let url: URL
     }
@@ -17,8 +17,13 @@ enum HLSRewriter {
         }
         let video = variants.filter { isVideo($0.info) }
         return (video.isEmpty ? variants : video).max {
-            (pixels($0.info), bandwidth($0.info)) < (pixels($1.info), bandwidth($1.info))
+            quality($0) < quality($1)
         }
+    }
+
+    static func quality(_ variant: Variant) -> (Int, Double, Int) {
+        let frames = attribute(variant.info, key: "FRAME-RATE").flatMap(Double.init) ?? 0
+        return (pixels(variant.info), frames.isFinite ? max(0, frames) : 0, bandwidth(variant.info))
     }
 
     /// Keep the sharpest video variant and the audio group it references.
@@ -40,8 +45,10 @@ enum HLSRewriter {
     static func pixels(_ info: String) -> Int {
         guard let raw = attribute(info, key: "RESOLUTION") else { return 0 }
         let parts = raw.lowercased().split(separator: "x")
-        guard parts.count == 2, let width = Int(parts[0]), let height = Int(parts[1]) else { return 0 }
-        return width * height
+        guard parts.count == 2, let width = Int(parts[0]), let height = Int(parts[1]),
+              width > 0, height > 0 else { return 0 }
+        let result = width.multipliedReportingOverflow(by: height)
+        return result.overflow ? 0 : result.partialValue
     }
 
     static func bandwidth(_ info: String) -> Int {

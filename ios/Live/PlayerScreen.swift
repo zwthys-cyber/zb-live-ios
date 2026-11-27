@@ -91,7 +91,7 @@ final class PlaybackModel: NSObject, ObservableObject {
             } catch is CancellationError {
                 tunnel.stop(); return
             } catch let tunnelError as TunnelError {
-                if case .notPlaylist = tunnelError {
+                if case .notPlaylist = tunnelError, group.first?.kind != .stripchat {
                     tunnel.stop()
                     for candidate in group {
                         begin(candidate.url, headers: item.headers)
@@ -118,6 +118,11 @@ final class PlaybackModel: NSObject, ObservableObject {
 
     /// Consecutive HLS addresses are opened together so the sharper playlist can win. FLV stays a later fallback.
     private static func grouped(_ candidates: [StreamCandidate]) -> [[StreamCandidate]] {
+        if candidates.count > 1, candidates.allSatisfy({ $0.kind == .stripchat }) {
+            // Compare CDN quality first. Keep individual routes for a player-level
+            // retry if the selected playlist loads but its video segments fail.
+            return [candidates] + candidates.map { [$0] }
+        }
         var groups: [[StreamCandidate]] = []
         var hls: [StreamCandidate] = []
         for candidate in candidates {

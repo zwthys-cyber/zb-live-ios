@@ -76,7 +76,7 @@ struct RemoteRoomsView: View {
                             router.open(room.item(platform: platform, fallback: LiveAPIConfiguration.production.bases[0]))
                         } label: {
                             VStack(alignment: .leading, spacing: 10) {
-                                RemoteCover(url: room.image, height: 180)
+                                RemoteCover(url: room.image, height: 180, stripchatID: room.stripchatID)
                                 Text(room.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
                                 Label("进入直播", systemImage: "play.fill").font(.caption2).foregroundStyle(Theme.accent)
                             }.padding(12).background(Theme.surface, in: RoundedRectangle(cornerRadius: 20))
@@ -95,7 +95,7 @@ struct RemoteRoomsView: View {
         guard !loading else { return }
         loading = true; error = nil
         defer { loading = false }
-        do { rooms = try await LiveAPI.shared.rooms(platformID: platform.id) }
+        do { rooms = try await LiveAPI.shared.rooms(platformID: platform.id, platformCode: platform.code) }
         catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
 }
@@ -103,12 +103,36 @@ struct RemoteRoomsView: View {
 private struct RemoteCover: View {
     let url: URL?
     let height: CGFloat
+    var stripchatID: String? = nil
+    @State private var fallbackURL: URL?
+
     var body: some View {
         GeometryReader { frame in
-            AsyncImage(url: url) { image in image.resizable().scaledToFill() } placeholder: {
-                ZStack { Theme.background; Image(systemName: "play.rectangle").font(.largeTitle).foregroundStyle(Theme.accent.opacity(0.6)) }
+            AsyncImage(url: url) { phase in
+                switch phase {
+                case .success(let image): image.resizable().scaledToFill()
+                case .failure: fallback
+                default:
+                    if url == nil { fallback }
+                    else { placeholder }
+                }
             }.frame(width: frame.size.width, height: height).clipped()
         }.frame(height: height).clipShape(RoundedRectangle(cornerRadius: 14)).accessibilityHidden(true)
+    }
+
+    private var fallback: some View {
+        AsyncImage(url: fallbackURL) { image in image.resizable().scaledToFill() } placeholder: {
+            placeholder
+        }.task(id: stripchatID) {
+            fallbackURL = nil
+            guard let stripchatID else { return }
+            let preview = try? await LiveAPI.shared.stripchatCover(roomID: stripchatID)
+            if !Task.isCancelled { fallbackURL = preview }
+        }
+    }
+
+    private var placeholder: some View {
+        ZStack { Theme.background; Image(systemName: "play.rectangle").font(.largeTitle).foregroundStyle(Theme.accent.opacity(0.6)) }
     }
 }
 
